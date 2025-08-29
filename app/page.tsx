@@ -1,4 +1,5 @@
 "use client";
+
 import { useState, useEffect, useRef } from "react";
 import { useTheme } from "next-themes";
 import { ModeToggle } from "@/components/theme-toggle";
@@ -21,20 +22,57 @@ interface ChatMessage {
   role: "human" | "ai";
   content: string;
   isStreaming?: boolean;
+  model?: string;
+  timestamp?: string;
+  tool_calls?: any[];
+}
+
+async function sendChatMessage(message: string) {
+  const id = "1";
+  const partitionKey = "1";
+
+  const res = await fetch("/api/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id, partitionKey, message }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Error: ${res.statusText}`);
+  }
+
+  const data = await res.json();
+  console.log("Print 2 from page.tsx - Received data:", data); // Debug print
+  console.log("AI Reply from backend:", data.aiReply); // Print aiReply
+
+  return {
+    reply: data.aiReply, // Using aiReply from the response
+    history: data.history,
+    model: data.model,
+    timestamp: data.timestamp,
+    tool_calls: data.tool_calls
+  };
+    
+
 }
 
 export default function Home() {
+  // Add error state
+  const [error, setError] = useState<string>("");
   const { theme } = useTheme();
   const particleColor = theme === "dark" ? "#ffffff" : "#000000"; // White for dark, black for light
 
+  const [id, setId] = useState("1");
+  const [partitionKey, setPartitionKey] = useState("1");
   const [message, setMessage] = useState("");
+  const [reply, setReply] = useState("");
   const [history, setHistory] = useState<ChatMessage[]>([]);
   const [provider, setProvider] = useState<"openai" | "gemini">("gemini");
   const [model, setModel] = useState(
     provider === "openai" ? "gpt-4o-mini" : "gemini-1.5-pro"
   );
   const [isStreaming, setIsStreaming] = useState(false);
-  const [streamingEnabled, setStreamingEnabled] = useState(true);
+  const [streamingEnabled, setStreamingEnabled] = useState(false);
   const abortControllerRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
@@ -60,41 +98,40 @@ export default function Home() {
     setMessage("");
 
     if (streamingEnabled) {
-      await sendStreamingMessage(message, updatedHistory.slice(0, -1)); // Don't include the current message in history
+      await sendStreamingMessage(message, updatedHistory.slice(0, -1));
     } else {
-      await sendRegularMessage(message, updatedHistory.slice(0, -1));
+      await sendRegularMessage(message, updatedHistory.slice(0, -1));  // Use sendRegularMessage instead
     }
   };
 
+  // Update the sendStreamingMessage function
   const sendStreamingMessage = async (userMessage: string, messageHistory: ChatMessage[]) => {
     setIsStreaming(true);
-    
-    // Create abort controller for canceling requests
     abortControllerRef.current = new AbortController();
 
-    // Add empty AI message that we'll stream into
+    // Initialize AI message with some initial content
     const aiMessage: ChatMessage = { 
       role: "ai", 
-      content: "", 
+      content: "Loading...", // Add initial content
       isStreaming: true 
     };
     setHistory(prev => [...prev, aiMessage]);
 
-    const requestBody = {
-      message: userMessage,
-      history: messageHistory,
-      model: model,
-      temperature: 0.7,
-      stream: true,
-    };
-
     try {
-      const response = await fetch("http://localhost:8000/chat/stream", {
+      const response = await fetch("/api/chat?stream=true", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify(requestBody),
+        body: JSON.stringify({
+          id: "1",
+          partitionKey: "1",
+          message: userMessage,
+          history: messageHistory,
+          model: model,
+          temperature: 0.7,
+          stream: true
+        }),
         signal: abortControllerRef.current.signal,
       });
 
@@ -104,81 +141,69 @@ export default function Home() {
 
       const reader = response.body?.getReader();
       const decoder = new TextDecoder();
-
+      
       if (!reader) {
         throw new Error("No response body reader available");
       }
 
+      let accumulatedContent = ""; // Track accumulated content
+
       while (true) {
         const { done, value } = await reader.read();
-        
         if (done) break;
 
         const chunk = decoder.decode(value, { stream: true });
-        const lines = chunk.split('\n');
+        const lines = chunk.split("\n");
 
         for (const line of lines) {
-          if (line.startsWith('data: ')) {
+          if (line.startsWith("data: ")) {
             try {
               const data = JSON.parse(line.slice(6));
-              
-              if (data.error) {
-                throw new Error(data.error);
-              }
-              
+              console.log("Received chunk:", data); // Debug log
+
               if (data.done) {
-                // Streaming complete
-                setHistory(prev => 
-                  prev.map((msg, index) => 
-                    index === prev.length - 1 
-                      ? { ...msg, isStreaming: false }
-                      : msg
+                setHistory(prev =>
+                  prev.map((msg, i) =>
+                    i === prev.length - 1 ? 
+                    { 
+                      ...msg, 
+                      isStreaming: false,
+                      content: accumulatedContent || "No response received" 
+                    } : msg
                   )
                 );
                 setIsStreaming(false);
                 return;
               }
-              
+
               if (data.content) {
-                // Directly append each chunk as it arrives (word by word)
-                setHistory(prev => 
-                  prev.map((msg, index) => 
-                    index === prev.length - 1 
-                      ? { ...msg, content: msg.content + data.content }
-                      : msg
+                accumulatedContent += data.content; // Accumulate content
+                setHistory(prev =>
+                  prev.map((msg, i) =>
+                    i === prev.length - 1 ? 
+                    { ...msg, content: accumulatedContent } : msg
                   )
                 );
               }
-            } catch (parseError) {
-              // Skip invalid JSON lines
-              console.warn("Failed to parse streaming data:", parseError);
+            } catch (error) {
+              console.error("Error parsing chunk:", error);
             }
           }
         }
       }
-    } catch (error: unknown) {
-      console.error("Streaming error:", error);
-      
-      if (error instanceof Error && error.name === 'AbortError') {
-        // Request was cancelled
-        setHistory(prev => 
-          prev.map((msg, index) => 
-            index === prev.length - 1 
-              ? { ...msg, content: msg.content + " [Cancelled]", isStreaming: false }
-              : msg
-          )
-        );
-      } else {
-        // Handle other errors
-        const errorMessage = `Error: ${error instanceof Error ? error.message : "Could not get a response from the chatbot."}`;
-        setHistory(prev => 
-          prev.map((msg, index) => 
-            index === prev.length - 1 
-              ? { ...msg, content: errorMessage, isStreaming: false }
-              : msg
-          )
-        );
-      }
+    } catch (err) {
+      console.error("Streaming error:", err);
+      // Update message with error
+      setHistory(prev =>
+        prev.map((msg, i) =>
+          i === prev.length - 1 ? 
+          { 
+            ...msg, 
+            content: `Error: ${err.message}`,
+            isStreaming: false 
+          } : msg
+        )
+      );
     } finally {
       setIsStreaming(false);
       abortControllerRef.current = null;
@@ -188,34 +213,67 @@ export default function Home() {
   const sendRegularMessage = async (userMessage: string, messageHistory: ChatMessage[]) => {
     setIsStreaming(true);
 
-    const requestBody = {
-      message: userMessage,
-      history: messageHistory,
-      model: model,
-      temperature: 0.7,
-    };
-
     try {
-      const response = await fetch("http://localhost:8000/chat", {
+      // First, log the outgoing request
+      console.log("Sending request with:", {
+        message: userMessage,
+        history: messageHistory,
+        model: model
+      });
+
+      const response = await fetch("/api/chat", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify(requestBody),
+        body: JSON.stringify({
+          id: "1",
+          partitionKey: "1",
+          message: userMessage,
+          history: messageHistory,
+          model: model,
+          temperature: 0.7,
+        }),
       });
+
+      if (!response.ok) {
+        throw new Error(`HTTP error! status: ${response.status}`);
+      }
 
       const data = await response.json();
       
+      // Add more detailed logging
+      console.log("API Response Structure:", {
+        hasAiReply: !!data.aiReply,
+        aiReplyType: typeof data.aiReply,
+        fullData: data
+      });
+
+      if (!data.aiReply) {
+        throw new Error("No AI reply received in response");
+      }
+
       const aiMessage: ChatMessage = {
         role: "ai",
-        content: data.response || "Error: No response from AI.",
+        content: data.aiReply,  // Remove the OR fallback to catch errors
+        model: data.model || model,
+        timestamp: data.timestamp || new Date().toISOString(),
+        tool_calls: data.tool_calls || []
       };
-      setHistory(prev => [...prev, aiMessage]);
+
+      // Log the message before updating state
+      console.log("Adding AI message to history:", aiMessage);
+
+      setHistory(prev => {
+        const newHistory = [...prev, aiMessage];
+        return newHistory;
+      });
+
     } catch (error) {
-      console.error("Error sending message:", error);
+      console.error("Error in sendRegularMessage:", error);
       const errorMessage: ChatMessage = {
         role: "ai",
-        content: "Error: Could not get a response from the chatbot.",
+        content: `Error: ${error.message}`,
       };
       setHistory(prev => [...prev, errorMessage]);
     } finally {
@@ -378,10 +436,30 @@ export default function Home() {
                         : "bg-gray-700 text-white"
                     }`}
                   >
-                    <div className="whitespace-pre-wrap">{chat.content}</div>
+                    <div className="whitespace-pre-wrap">
+                      {chat.isStreaming ? (
+                        <div>
+                          {chat.content || "Loading..."}
+                          <div className="animate-pulse w-2 h-4 bg-gray-400 rounded inline-block ml-1"/>
+                        </div>
+                      ) : (
+                        <div>{chat.content || "No content available"}</div>
+                      )}
+                    </div>
                     {chat.isStreaming && (
                       <div className="inline-block ml-1">
                         <div className="animate-pulse w-2 h-4 bg-gray-400 rounded inline-block"></div>
+                      </div>
+                    )}
+                    {chat.role === "ai" && chat.timestamp && (
+                      <div className="text-xs text-gray-400 mt-1">
+                        {new Date(chat.timestamp).toLocaleTimeString()}
+                        {chat.model && ` • ${chat.model}`}
+                      </div>
+                    )}
+                    {chat.tool_calls && chat.tool_calls.length > 0 && (
+                      <div className="text-xs text-gray-400 mt-1">
+                        Tools used: {chat.tool_calls.length}
                       </div>
                     )}
                   </div>
@@ -391,7 +469,7 @@ export default function Home() {
             </div>
           </main>
 
-          <footer className="p-4 ">
+          <footer className="p-4">
             <div className="max-w-4xl mx-auto">
               {/* Status Bar */}
               {isStreaming && (
@@ -399,14 +477,6 @@ export default function Home() {
                   <span>
                     {streamingEnabled ? "🔄 Streaming response..." : "⏳ Generating response..."}
                   </span>
-                  {/* {streamingEnabled && (
-                    <button
-                      onClick={cancelStreaming}
-                      className="bg-destructive text-destructive-foreground px-2 py-1 rounded text-xs hover:bg-destructive/90"
-                    >
-                      Cancel
-                    </button>
-                  )} */}
                 </div>
               )}
               
@@ -438,28 +508,28 @@ export default function Home() {
                     <span className="sr-only">Send Message</span>
                   </Button>
                 </div>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  onClick={clearHistory}
-                  disabled={isStreaming}
-                  className="ml-2"
-                  title="Clear chat history"
-                >
-                  <Plus className="h-5 w-5" />
-                  <span className="sr-only">Clear History</span>
-                </Button>
-              </div>
-              
-              {/* Model Info */}
-              <div className="mt-2 text-xs text-muted-foreground text-center">
-                Using {model} • {streamingEnabled ? "Streaming Mode" : "Regular Mode"}
-              </div>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        onClick={clearHistory}
+                        disabled={isStreaming}
+                        className="ml-2"
+                        title="Clear chat history"
+                      >
+                        <Plus className="h-5 w-5" />
+                        <span className="sr-only">Clear History</span>
+                      </Button>
+                    </div>
+                    
+                    {/* Model Info */}
+                    <div className="mt-2 text-xs text-muted-foreground text-center">
+                      Using {model} • {streamingEnabled ? "Streaming Mode" : "Regular Mode"}
+                    </div>
+                  </div>
+                </footer>
+              </>
+            )}
             </div>
-          </footer>
-        </>
-      )}
-    </div>
-  </div>
-  );
-}
+          </div>
+        );
+      }
